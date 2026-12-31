@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Pinecone } from "@pinecone-database/pinecone";
 
 const SHARED_NAMESPACE = "pagewise-shared";
@@ -44,10 +45,18 @@ export const getPineconeIndex = () => {
   return index;
 };
 
+// Store only the active version in a separate control namespace.
+const CONTROL = "pagewise-control";
+const activeNamespace = async () => {
+  const { records } = await getPineconeIndex().fetch({ namespace: CONTROL, ids: ["active"] });
+  return records.active?.metadata?.version ?? SHARED_NAMESPACE;
+};
+
 export const searchChunks = async (queryEmbedding) => {
   const index = getPineconeIndex();
   const results =
     await index.query({
+      namespace: await activeNamespace(),
       vector: queryEmbedding,
       topK: 3,
       includeMetadata: true
@@ -57,8 +66,9 @@ export const searchChunks = async (queryEmbedding) => {
 };
 
 export const getCurrentDocumentStatus = async () => {
+  const namespace = await activeNamespace();
   const stats = await getPineconeIndex().describeIndexStats();
-  const vectorCount = stats.namespaces?.[SHARED_NAMESPACE]?.recordCount ?? 0;
+  const vectorCount = stats.namespaces?.[namespace]?.recordCount ?? 0;
 
   return {
     hasDocument: vectorCount > 0,
@@ -73,15 +83,25 @@ export const replaceCurrentDocument = (records) => {
     }
 
     const currentIndex = getPineconeIndex();
-    const stats = await currentIndex.describeIndexStats();
-    const currentVectorCount =
-      stats.namespaces?.[SHARED_NAMESPACE]?.recordCount ?? 0;
-
-    if (currentVectorCount > 0) {
-      await currentIndex.deleteAll();
+    const namespace = "pagewise-" + randomUUID();
+    // Never mutate the active document while preparing a replacement.
+    for (let offset = 0; offset < records.length; offset += 50) {
+      await currentIndex.upsert({ namespace, records: records.slice(offset, offset + 50) });
     }
 
-    await currentIndex.upsert({ records });
+    // Pinecone is eventually consistent. Publish only after all chunks appear.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const stats = await currentIndex.describeIndexStats();
+      if (stats.namespaces?.[namespace]?.recordCount === records.length) {
+        await currentIndex.upsert({
+          namespace: CONTROL,
+          records: [{ id: "active", values: records[0].values, metadata: { version: namespace } }]
+        });
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    throw new Error("New PDF did not finish indexing; previous PDF retained");
   });
 
   replacementQueue = replacement.then(
